@@ -1,0 +1,1500 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>手势圣诞树 · 字符点云 12 秒</title>
+<style>
+  :root{ color-scheme: dark; }
+  html, body{ margin:0; height:100%; background:#05080e; overflow:hidden; }
+  canvas#stage{ display:block; width:100vw; height:100vh; }
+  video#cam{ position:fixed; left:-10000px; top:0; width:320px; height:240px; opacity:0; pointer-events:none; }
+  #intro{
+    position:fixed; inset:0; z-index:10; display:flex; align-items:center; justify-content:center;
+    background:rgba(4,8,16,.55); -webkit-backdrop-filter:blur(8px); backdrop-filter:blur(8px);
+    font-family:"PingFang SC","Noto Sans SC",system-ui,-apple-system,sans-serif;
+    color:#dbe7f6; transition:opacity .35s ease;
+  }
+  #intro.hide{ opacity:0; pointer-events:none; }
+  .card{
+    width:min(580px, 88vw); max-height:88vh; overflow:auto; padding:22px 26px 24px;
+    background:rgba(9,16,27,.86); border:1px solid rgba(120,175,220,.25);
+    border-radius:16px; box-shadow:0 20px 60px rgba(0,0,0,.55);
+  }
+  .card h1{ margin:0 0 4px; font-size:20px; letter-spacing:.06em; color:#eaf3ff; font-weight:600; }
+  .card p.sub{ margin:0 0 16px; font-size:11px; color:#7f97b5; letter-spacing:.12em; }
+  .card ol{ margin:0 0 14px; padding-left:20px; font-size:13.5px; line-height:1.85; color:#c4d4e6; }
+  .card ol b{ color:#ffe4a8; font-weight:600; }
+  .keys{ font-size:12px; line-height:2; color:#8ba3bf; border-top:1px dashed rgba(120,175,220,.2); padding-top:10px; }
+  .keys kbd{
+    font-family:ui-monospace,Menlo,monospace; background:rgba(120,175,220,.14);
+    border:1px solid rgba(120,175,220,.22); border-radius:4px; padding:1px 5px; margin:0 2px;
+    color:#d6e6f8; font-size:11px;
+  }
+  .btn{
+    margin-top:16px; width:100%; padding:12px 0; font-size:14px; letter-spacing:.18em; cursor:pointer;
+    color:#08111d; background:linear-gradient(180deg,#ffe3a6,#e8b84b); border:0; border-radius:10px; font-weight:700;
+    font-family:inherit;
+  }
+  .btn:hover{ filter:brightness(1.06); }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<video id="cam" playsinline muted autoplay></video>
+
+<div id="intro">
+  <div class="card">
+    <h1>手势圣诞 · 12 秒字符动画</h1>
+    <p class="sub">CHARACTER POINT CLOUD / MEDIAPIPE HANDS / WEB AUDIO</p>
+    <ol>
+      <li><b>握拳 → 张开</b>：一串灯从夜空落下，铺满地面</li>
+      <li><b>单手张开 + 另一手画圈</b>：圣诞树从地面逐层长出</li>
+      <li><b>打响指</b>：树顶的星星炸开并旋转</li>
+      <li><b>竖起食指画圈</b>：灯串沿树身一圈圈点亮</li>
+      <li><b>双手张开并举高</b>：树下弹出成堆礼物</li>
+      <li><b>比一个 V</b>：白色驯鹿从树前跑过</li>
+    </ol>
+    <div class="keys">
+      快捷键：<kbd>空格</kbd>下一段 <kbd>P</kbd>暂停 <kbd>R</kbd>重播 <kbd>1</kbd>-<kbd>6</kbd>跳段 <kbd>V</kbd>分屏 <kbd>G</kbd>说明<br />
+      没有摄像头权限时，整部片会自动播放完 12 秒。
+    </div>
+    <button class="btn" id="startBtn">开 始</button>
+  </div>
+</div>
+
+<script src="https://fastly.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script>
+'use strict';
+
+/* =========================================================
+   00. 可调参数（全部集中在这里，方便改）
+   ========================================================= */
+const CFG = {
+  COLS: 124,                // 字符网格固定列数
+  CELL_RATIO: 1.7,          // 单元格高宽比
+  TREE: {
+    POINTS: 180000,         // 树点云数量（约 20 万）
+    LAYERS: 9,              // 锥体 + 裙边的层数
+    HEIGHT: 150,            // 树高（世界单位）
+    RADIUS: 52,             // 树底半径 => 底部宽度约占画面 86%
+    TILT: 0.055,            // 转轴倾斜（透视感）
+  },
+  LIGHTS: 180,              // 树身灯串数量
+  ROT_SPEED: 0.28,          // 树自转速度（弧度/秒）
+  GIFTS: { COUNT: 27, MAXW: 1 / 6, MINW: 1 / 12 },   // 最大 ≈ 树宽1/6，最小 ≈ 1/12
+  GESTURE: {
+    HOLD: 0.35,             // 手势保持时间（秒）
+    CIRCLE_DEG: 300,        // 画圈累计转角阈值
+    CIRCLE_WIN: 2000,       // 画圈采样窗口（毫秒）
+    FINGER_EPS: 0.055,      // 手指伸直判定的距离补偿
+    SNAP_WIN: 420,          // 打响指判定窗口（毫秒）
+    FIST_WIN: 2200,         // 握拳后多久内张开有效
+  },
+  TIMELINE: [1.5, 4.1, 0.65, 3.0, 1.55, 1.6],   // 六段时长（秒），合计约 12s
+  AUTO_IDLE: 12000,         // 有摄像头但长时间没手势 -> 自动播放（毫秒）
+  SNOW: 120,                // 雪花数量
+  STARS: 170,               // 星点数量
+};
+
+/* =========================================================
+   01. 小工具
+   ========================================================= */
+const clamp = (v, a = 0, b = 1) => (v < a ? a : v > b ? b : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+const easeOutCubic = t => 1 - Math.pow(1 - t, 3);
+const easeInOutCubic = t => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+const easeOutBack = t => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2); };
+const dist2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const nowMs = () => performance.now();
+
+/* =========================================================
+   02. 画布 / 字符网格 / 调色板
+   ========================================================= */
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d', { alpha: false });
+const video = document.getElementById('cam');
+
+let W = 0, H = 0, DPR = 1;
+let bgGrad = null;
+
+const grid = { cols: CFG.COLS, rows: 0, code: null, col: null, depth: null, cw: 8, ch: 14 };
+const palette = [];
+const paletteMap = new Map();
+
+function pal(hex) {
+  let i = paletteMap.get(hex);
+  if (i === undefined) {
+    if (palette.length >= 250) return 0;
+    i = palette.length;
+    palette.push(hex);
+    paletteMap.set(hex, i);
+  }
+  return i;
+}
+
+function resize() {
+  W = window.innerWidth;
+  H = window.innerHeight;
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.floor(W * DPR);
+  canvas.height = Math.floor(H * DPR);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+  grid.cols = CFG.COLS;
+  grid.cw = W / grid.cols;
+  grid.ch = grid.cw * CFG.CELL_RATIO;
+  grid.rows = Math.max(24, Math.ceil(H / grid.ch));
+  const n = grid.cols * grid.rows;
+  grid.code = new Uint16Array(n);
+  grid.col = new Uint8Array(n);
+  grid.depth = new Float32Array(n);
+  bgGrad = null;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+}
+
+const CHAR_CACHE = new Map();
+function chStr(code) {
+  let s = CHAR_CACHE.get(code);
+  if (s === undefined) { s = String.fromCharCode(code); CHAR_CACHE.set(code, s); }
+  return s;
+}
+
+// 往网格里写字符（HUD / 文字都走这里，保证“一切都在字符网格上”）
+function putCell(col, row, code, ci, z) {
+  col |= 0; row |= 0;
+  if (col < 0 || col >= grid.cols || row < 0 || row >= grid.rows) return;
+  const i = row * grid.cols + col;
+  if (z !== undefined) {
+    if (z > grid.depth[i]) return;
+    grid.depth[i] = z;
+  }
+  grid.code[i] = code;
+  grid.col[i] = ci;
+}
+
+function putStr(str, col, row, ci) {
+  for (let i = 0; i < str.length; i++) putCell(col + i, row, str.charCodeAt(i), ci, -1e6);
+}
+
+/* =========================================================
+   03. 背景：星空 / 雪 / 流星
+   ========================================================= */
+const stars = [];
+const snow = [];
+let meteor = { t: -1, x: 0, y: 0, vx: 0, vy: 0, next: 4000 };
+
+function initSky() {
+  stars.length = 0;
+  for (let i = 0; i < CFG.STARS; i++) {
+    stars.push({
+      x: Math.random(),
+      y: Math.random() * 0.92,
+      ch: Math.random() < 0.55 ? '.' : (Math.random() < 0.6 ? '*' : '+'),
+      ci: pal(Math.random() < 0.3 ? '#cfe3ff' : '#8fa9c8'),
+      tw: Math.random() * 6.28,
+      sp: 0.6 + Math.random() * 1.6,
+    });
+  }
+  snow.length = 0;
+  for (let i = 0; i < CFG.SNOW; i++) {
+    snow.push({
+      x: Math.random(),
+      y: Math.random(),
+      vy: 0.012 + Math.random() * 0.03,
+      drift: (Math.random() - 0.5) * 0.02,
+      ch: Math.random() < 0.6 ? '.' : (Math.random() < 0.5 ? '*' : 'o'),
+      ci: pal(Math.random() < 0.4 ? '#e7f2ff' : '#94b0cd'),
+      ph: Math.random() * 6.28,
+    });
+  }
+}
+
+function paintBg() {
+  if (!bgGrad) {
+    bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+    bgGrad.addColorStop(0, '#070b14');
+    bgGrad.addColorStop(0.55, '#0b1220');
+    bgGrad.addColorStop(1, '#132033');
+  }
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawSky(dt, now) {
+  // 星点
+  for (const s of stars) {
+    const a = 0.55 + 0.45 * Math.sin(now * s.sp + s.tw);
+    if (a < 0.35) continue;
+    putCell(s.x * grid.cols, s.y * grid.rows, s.ch.charCodeAt(0), s.ci, 1e8);
+  }
+  // 雪
+  for (const f of snow) {
+    f.y += f.vy * dt * 12;
+    f.x += (f.drift + Math.sin(now * 0.7 + f.ph) * 0.004) * dt * 12;
+    if (f.y > 1.02) { f.y = -0.02; f.x = Math.random(); }
+    if (f.x < -0.02) f.x = 1.01;
+    if (f.x > 1.02) f.x = -0.01;
+    putCell(f.x * grid.cols, f.y * grid.rows, f.ch.charCodeAt(0), f.ci, 1e7);
+  }
+  // 流星
+  meteor.next -= dt * 1000;
+  if (meteor.t < 0 && meteor.next <= 0) {
+    meteor.t = 0;
+    meteor.x = 0.15 + Math.random() * 0.6;
+    meteor.y = 0.05 + Math.random() * 0.25;
+    meteor.vx = 0.55 + Math.random() * 0.3;
+    meteor.vy = 0.28 + Math.random() * 0.15;
+    meteor.next = 6000 + Math.random() * 8000;
+  }
+  if (meteor.t >= 0) {
+    meteor.t += dt;
+    const life = meteor.t / 0.9;
+    if (life > 1) { meteor.t = -1; }
+    else {
+      const ci = pal('#dff0ff');
+      for (let k = 0; k < 10; k++) {
+        const tt = meteor.t - k * 0.022;
+        if (tt < 0) break;
+        const c = (meteor.x + meteor.vx * tt) * grid.cols;
+        const r = (meteor.y + meteor.vy * tt) * grid.rows;
+        putCell(c, r, (k < 3 ? '*' : (k < 6 ? '+' : '.')).charCodeAt(0), ci, 1e6);
+      }
+    }
+  }
+}
+
+/* =========================================================
+   04. 圣诞树点云：9 层“锥体 + 裙边”
+   ========================================================= */
+const TREE = {
+  n: 0,
+  x: null, y: null, z: null,
+  code: new Uint16Array(0),
+  ci: new Uint8Array(0),
+  cd: new Uint8Array(0),
+};
+const RAMP = '.,:;+*#@';   // 由稀到密、由小到大的字符阶梯
+
+function treeRadiusAt(y) {
+  const t = clamp(y / CFG.TREE.HEIGHT);
+  return CFG.TREE.RADIUS * Math.pow(1 - t, 0.93);
+}
+
+function buildTree() {
+  const N = CFG.TREE.POINTS;
+  const Ht = CFG.TREE.HEIGHT, R = CFG.TREE.RADIUS, L = CFG.TREE.LAYERS;
+
+  TREE.n = N;
+  TREE.x = new Float32Array(N);
+  TREE.y = new Float32Array(N);
+  TREE.z = new Float32Array(N);
+  TREE.code = new Uint16Array(N);
+  TREE.ci = new Uint8Array(N);
+  TREE.cd = new Uint8Array(N);
+
+  // 层间距 / 层高（层与层大幅重叠，裙摆盖住下一层）
+  const step = Ht / (L + 0.25);
+  const lh = step * 1.82;
+
+  let i = 0, guard = 0;
+
+  while (i < N && guard < N * 6) {
+    guard++;
+
+    const th = Math.random() * Math.PI * 2;
+    const isRim = Math.random() < 0.21;   // 21% 的点做“裙摆”，其余做锥体表面
+
+    let y, rr, li, v = 0;
+
+    if (isRim) {
+      // ===== 裙摆：每层底部下垂的波浪形外沿（不是水平圆环） =====
+      li = (Math.random() * L) | 0;
+      const sag = 2.4 * Math.sin(th * 6 + li * 1.7) + 1.2 * Math.sin(th * 13 - li);
+      y = li * step + sag + (Math.random() - 0.5) * 2.6;
+      if (y < 1) y = 1;
+      if (y > Ht) continue;
+      const baseR = R * Math.pow(1 - y / Ht, 0.88);
+      const wav =
+        1.03 +
+        0.095 * Math.sin(th * 11 + li * 2.1) +
+        0.055 * Math.sin(th * 23 - li * 1.2) +
+        0.030 * Math.sin(th * 37 + li * 0.7);
+      rr = baseR * wav;
+    } else {
+      // ===== 锥体表面：层内向上收窄 =====
+      li = (Math.random() * L) | 0;
+      const yb = li * step;
+      v = Math.pow(Math.random(), 0.5);        // 偏向层底，更蓬松
+      y = yb + v * lh;
+      if (y > Ht) continue;
+      const coneR = R * Math.pow(1 - y / Ht, 0.90);
+      let f = 1 - 0.50 * v;
+      f *= 1 + 0.09 * Math.exp(-v * 10);
+      rr = coneR * f;
+      // 表面碎波，避免光滑圆锥
+      rr *= 1 + 0.045 * Math.sin(th * 27 + y * 0.42) + 0.03 * Math.sin(th * 11 - y * 0.2);
+    }
+
+    // 毛茸茸的子波瓣
+    const lobe =
+      1 +
+      0.085 * Math.sin(th * 7 + li * 2.1) +
+      0.050 * Math.sin(th * 15 - li * 1.4) +
+      0.032 * Math.sin(th * 25 + li * 0.8) +
+      0.028 * (Math.random() - 0.5);
+    rr *= lobe;
+
+    if (rr < 0.35) continue;
+
+    const px = Math.cos(th) * rr;
+    const pz = Math.sin(th) * rr;
+
+    // 光照：侧面亮度不同（光从左前上方来）
+    const nx = Math.cos(th), nz = Math.sin(th);
+    const ndl = nx * -0.42 + 0.34 * 0.62 + nz * 0.74;
+    let b = 0.18 + 0.82 * Math.pow(Math.max(0, ndl), 0.8);
+    b *= 0.86 + Math.random() * 0.28;
+    // 裙摆加亮 + 层底阴影：让 9 层"台阶"在字符疏密上看得出来
+    if (isRim) b = 0.80 + Math.random() * 0.20;
+    else if (v < 0.10) b *= 0.40;
+    b = clamp(b, 0.02, 1);
+
+    // 稀疏度：暗面更稀（字符疏密表现明暗）
+    if (Math.random() > 0.22 + 0.78 * b) continue;
+
+    // 字符：暗 -> 小点，亮 -> 实心
+    const k2 = clamp(b * 1.04 + (Math.random() - 0.5) * 0.5);
+    const code = RAMP.charCodeAt(Math.max(0, Math.min(RAMP.length - 1, Math.floor(k2 * RAMP.length))));
+
+    // 颜色：深绿 -> 亮绿；裙摆与边缘挂霜白
+    const frost = isRim ? Math.random() < 0.30 : b > 0.88 && Math.random() < 0.18;
+    let hex, hexDark;
+    if (frost) {
+      const l = Math.round((74 + 18 * b) / 8) * 8;
+      hex = 'hsl(166,32%,' + l + '%)';
+      hexDark = 'hsl(166,28%,' + Math.max(44, l - 20) + '%)';
+    } else {
+      const h = Math.round((106 + 42 * b) / 10) * 10;
+      const l = Math.max(8, Math.round((8 + 46 * b) / 6) * 6);
+      const s = Math.round((40 + 28 * b) / 8) * 8;
+      hex = 'hsl(' + h + ',' + s + '%,' + l + '%)';
+      hexDark = 'hsl(' + h + ',' + s + '%,' + Math.max(5, l - 10) + '%)';
+    }
+
+    TREE.x[i] = px;
+    TREE.y[i] = y;
+    TREE.z[i] = pz;
+    TREE.code[i] = code;
+    TREE.ci[i] = pal(hex);
+    TREE.cd[i] = pal(hexDark);
+    i++;
+  }
+  TREE.n = i;
+}
+
+function drawTree(stage, grow) {
+  const Ht = CFG.TREE.HEIGHT;
+  const growY = Ht * grow * 1.02;
+  if (growY <= 0) return;
+
+  const rot = clock * CFG.ROT_SPEED;
+  const cs = Math.cos(rot), sn = Math.sin(rot);
+  const tilt = CFG.TREE.TILT;
+  const ct = Math.cos(tilt), st = Math.sin(tilt);
+
+  const D = stage.D, fx = stage.focalX, fy = stage.focalY;
+  const cx = stage.cx, baseY = stage.baseY, y0 = stage.y0;
+  const cols = grid.cols, rows = grid.rows;
+
+  for (let i = 0; i < TREE.n; i++) {
+    const yy = TREE.y[i];
+    if (yy > growY) continue;
+    const code = TREE.code[i];
+    if (!code) continue;
+
+    const x0 = TREE.x[i], z0 = TREE.z[i];
+    const xr = x0 * cs - z0 * sn;
+    const zr = x0 * sn + z0 * cs;
+    // 绕 X 轴微倾，得到一点透视
+    const yr = yy * ct - zr * st;
+    const z2 = yy * st + zr * ct;
+
+    const inv = 1 / (D + z2);
+    const col = (cx + xr * fx * inv) | 0;
+    const row = (baseY - yr * fy * inv) | 0;
+    if (col < 0 || col >= cols || row < y0 || row >= rows) continue;
+
+    const idx = row * cols + col;
+    if (z2 < grid.depth[idx]) {
+      grid.depth[idx] = z2;
+      grid.code[idx] = code;
+      grid.col[idx] = z2 > 10 ? TREE.cd[i] : TREE.ci[i];
+    }
+  }
+}
+
+/* =========================================================
+   05. 树顶的星 / 树身灯串 / 地面灯
+   ========================================================= */
+const starPts = [];
+function buildStar() {
+  starPts.length = 0;
+  const rays = 18;
+  for (let r = 0; r < rays; r++) {
+    const a = (r / rays) * Math.PI * 2 - Math.PI / 2;
+    const len = (r % 2 ? 5.5 : 10.5) * 1.0;
+    for (let k = 1; k <= 14; k++) {
+      const t = k / 14;
+      starPts.push({
+        x: Math.cos(a) * len * t,
+        y: Math.sin(a) * len * t,
+        ch: t > 0.88 ? '.' : (t > 0.55 ? '+' : '*'),
+      });
+    }
+  }
+  for (let k = 0; k < 80; k++) {
+    const a = Math.random() * Math.PI * 2, rr = Math.sqrt(Math.random()) * 2.6;
+    starPts.push({ x: Math.cos(a) * rr, y: Math.sin(a) * rr, ch: '@' });
+  }
+}
+
+function drawStar(stage, p3) {
+  const Ht = CFG.TREE.HEIGHT + 8;
+  const explode = easeOutCubic(clamp(p3 * 1.5));
+  const scale = 1 + 1.05 * explode + 0.05 * Math.sin(clock * 3);
+  const spin = clock * 0.9 + explode * 7.0;
+
+  const cs = Math.cos(spin), sn = Math.sin(spin);
+  const ciW = pal('#fff6d2'), ciG = pal('#ffd873'), ciB = pal('#fffdf5');
+  const D = stage.D;
+
+  for (let i = 0; i < starPts.length; i++) {
+    const p = starPts[i];
+    const sx = (p.x * scale) * cs - (p.y * scale) * sn;
+    const sy = (p.x * scale) * sn + (p.y * scale) * cs;
+    const wx = sx;
+    const wy = Ht + sy;
+    const wz = 0;
+    const inv = 1 / (D + wz);
+    const col = (stage.cx + wx * stage.focalX * inv) | 0;
+    const row = (stage.baseY - wy * stage.focalY * inv) | 0;
+    if (row < stage.y0 || row >= grid.rows) continue;
+    const ci = p.ch === '@' ? ciB : (i % 5 === 0 ? ciG : ciW);
+    putCell(col, row, p.ch.charCodeAt(0), ci, -50 + p.x * 0.001);
+  }
+}
+
+const lights = [];
+function buildLights() {
+  lights.length = 0;
+  const N = CFG.LIGHTS;
+  for (let k = 0; k < N; k++) {
+    const t = (k + 0.5) / N;
+    const y = 8 + t * (CFG.TREE.HEIGHT - 20);
+    const r = treeRadiusAt(y) * 1.03;
+    const a = t * Math.PI * 2 * 5.2 + 0.4;   // 螺旋绕树
+    lights.push({
+      x: Math.cos(a) * r,
+      y: y,
+      z: Math.sin(a) * r,
+      hue: k % 4,
+      ph: Math.random() * 6.28,
+    });
+  }
+}
+
+const LIGHT_COLORS = ['#ffd27a', '#ffb347', '#ffe9a8', '#ff8a5c'];
+
+function drawTreeLights(p4, stage) {
+  if (p4 <= 0) return;
+  const rot = clock * CFG.ROT_SPEED;
+  const cs = Math.cos(rot), sn = Math.sin(rot);
+  const tilt = CFG.TREE.TILT, ct = Math.cos(tilt), st = Math.sin(tilt);
+  const D = stage.D;
+  const litCount = p4 * lights.length;
+
+  for (let k = 0; k < lights.length; k++) {
+    if (k > litCount) break;
+    const L = lights[k];
+    const age = p4 * lights.length - k;      // 刚点亮的灯做一次爆闪
+    if (Math.sin(clock * 7 + L.ph) > 0.985 && age > 6) continue;
+
+    const xr = L.x * cs - L.z * sn;
+    const zr = L.x * sn + L.z * cs;
+    const yr = L.y * ct - zr * st;
+    const z2 = L.y * st + zr * ct;
+
+    const inv = 1 / (D + z2);
+    const col = (stage.cx + xr * stage.focalX * inv) | 0;
+    const row = (stage.baseY - yr * stage.focalY * inv) | 0;
+    if (row < stage.y0 || row >= grid.rows) continue;
+
+    const flash = age < 4 ? (4 - age) / 4 : 0;
+    const ch = flash > 0.6 ? '@' : (age < 3 ? '*' : (k % 3 === 0 ? 'o' : 'O'));
+    putCell(col, row, ch.charCodeAt(0), pal(flash > 0.5 ? '#fffbe8' : LIGHT_COLORS[L.hue]), -60 + z2 * 0.001);
+  }
+}
+
+function drawFallingLights(p1, stage) {
+  const N = 46;
+  const Ht = CFG.TREE.HEIGHT;
+  const warm = [pal('#ffd27a'), pal('#ffb347'), pal('#ffe9a8')];
+  for (let k = 0; k < N; k++) {
+    const bx = ((k / (N - 1)) - 0.5) * CFG.TREE.RADIUS * 2.7;
+    const delay = (k % 9) * 0.045;
+    const t = clamp((p1 * 1.45 - delay) / 0.75);
+    if (t <= 0) continue;
+    const fall = Math.pow(1 - t, 2);                 // 重力加速下落
+    const y = 2 + (Ht * 1.15 - 2) * fall;
+    const z = ((k % 5) - 2) * 8;
+
+    const inv = 1 / (stage.D + z);
+    const col = (stage.cx + bx * stage.focalX * inv) | 0;
+    const row = (stage.baseY - y * stage.focalY * inv) | 0;
+    if (row < stage.y0 || row >= grid.rows) continue;
+
+    const ch = t < 0.98 ? (k % 4 === 0 ? '*' : 'o') : (Math.sin(clock * 6 + k) > 0 ? 'o' : 'O');
+    putCell(col, row, ch.charCodeAt(0), warm[k % 3], -60);
+  }
+}
+
+function drawGroundLights(stage, p2) {
+  const N = 52;
+  const warm = [pal('#ffcf72'), pal('#ffb347')];
+  const flick = p2 > 0 ? 1 : 0.55;
+  for (let k = 0; k < N; k++) {
+    const x = ((k / (N - 1)) - 0.5) * CFG.TREE.RADIUS * 2.9;
+    const inv = 1 / (stage.D + 8);
+    const col = (stage.cx + x * stage.focalX * inv) | 0;
+    const row = (stage.baseY - 2 * stage.focalY * inv) | 0;
+    if (row < stage.y0 || row >= grid.rows) continue;
+    const blink = Math.sin(clock * 4 + k * 0.7) * 0.5 + 0.5;
+    if (blink * flick < 0.25) continue;
+    putCell(col, row, (k % 3 === 0 ? 'o' : '.').charCodeAt(0), warm[k % 2], -40);
+  }
+}
+
+/* =========================================================
+   06. 礼物盒点云（25+，三排，从中间向两侧弹出）
+   ========================================================= */
+let gifts = [];
+
+function giftHue(i) {
+  const hs = [354, 145, 43, 222, 268, 18];
+  return hs[i % hs.length];
+}
+
+function buildGifts() {
+  gifts = [];
+  const R = CFG.TREE.RADIUS;
+  const rowsDef = [
+    { z: -56, f: 0.62, n: 8 },   // 后排
+    { z: -74, f: 0.82, n: 9 },   // 中排
+    { z: -92, f: 1.00, n: 10 },  // 前排（最大，最靠近镜头）
+  ];
+  const maxW = (R * 2) * CFG.GIFTS.MAXW;   // 最大 ≈ 树宽 1/6
+
+  let idx = 0;
+  for (const row of rowsDef) {
+    for (let i = 0; i < row.n; i++) {
+      const t = row.n === 1 ? 0.5 : i / (row.n - 1);
+      const x = (t - 0.5) * R * 3.55 + (Math.random() - 0.5) * R * 0.18;  // 2.95→3.55：铺满并超出树冠
+      const size = maxW * row.f * (0.74 + Math.random() * 0.46);
+
+      const w = size, hh = size * 0.88, dd = size * 0.85;
+      const hue = giftHue(idx);
+
+      const cFront = pal('hsl(' + hue + ',68%,50%)');
+      const cSide = pal('hsl(' + hue + ',66%,32%)');
+      const cTop = pal('hsl(' + hue + ',78%,64%)');
+      const cRib = pal('#ffd873');
+      const cRibDark = pal('hsl(42,72%,46%)');
+      const cLid = pal('hsl(' + hue + ',80%,74%)');
+
+      const pts = [];
+      const nx = 11, ny = 7;                 // 正面分辨率（越大盒子越精细）
+      const cEdge = pal('hsl(' + hue + ',62%,20%)');   // 描边：深色，让盒子彼此分开
+
+      // 正面（含描边 + 中央竖丝带）
+      for (let a = 0; a < nx; a++) for (let b = 0; b < ny; b++) {
+        const lx = -w / 2 + (w * a) / (nx - 1);
+        const ly = (hh * b) / (ny - 1);
+        const edge = a === 0 || a === nx - 1 || b === 0;
+        const rib = Math.abs(lx) < w * 0.075;
+        pts.push({
+          lx, ly, lz: dd / 2,
+          ci: edge ? cEdge : (rib ? cRib : cFront),
+          ch: rib ? '|' : (edge ? ':' : '#'),
+        });
+      }
+      // 侧面（更暗 + 描边）
+      for (let a = 0; a < 5; a++) for (let b = 0; b < ny; b++) {
+        pts.push({
+          lx: w / 2,
+          ly: (hh * b) / (ny - 1),
+          lz: -dd / 2 + (dd * a) / 4,
+          ci: b === 0 ? cEdge : cSide,
+          ch: b === 0 ? ':' : '#',
+        });
+      }
+      // 顶面（盒盖）：整行亮色，最外一行做描边
+      for (let a = 0; a < nx; a++) for (let b = 0; b < 5; b++) {
+        const lx = -w / 2 + (w * a) / (nx - 1);
+        const rib = Math.abs(lx) < w * 0.075;
+        pts.push({
+          lx,
+          ly: hh,
+          lz: -dd / 2 + (dd * b) / 4,
+          ci: a === 0 || a === nx - 1 ? cEdge : (rib ? cRibDark : cLid),
+          ch: rib ? '=' : '=',
+        });
+      }
+      // 竖向丝带压线
+      for (let b = 0; b < 7; b++) {
+        pts.push({ lx: 0, ly: (hh * b) / 6, lz: dd / 2 + 0.01, ci: cRib, ch: '|' });
+      }
+
+      // rowShift：越靠近镜头的排，落点越低，三排才能看出层次
+      const rowShift = (row.z + 92) * 0.32;
+      gifts.push({ x, y: 0, z: row.z, rowShift, w, h: hh, d: dd, pts, order: 0 });
+      idx++;
+    }
+  }
+
+  // 从中间向两侧排序，决定弹出顺序
+  gifts.sort((a, b) => Math.abs(a.x) - Math.abs(b.x));
+  gifts.forEach((g, i) => { g.delay = i * 0.038; });
+}
+
+function drawGifts(p5, stage) {
+  if (p5 <= 0) return;
+  const D = stage.D, fx = stage.focalX, fy = stage.focalY;
+  for (const g of gifts) {
+    const s = easeOutBack(clamp((p5 * 1.9 - g.delay) / 0.35));
+    if (s <= 0.002) continue;
+    for (const p of g.pts) {
+      const wx = g.x + p.lx * s;
+      const wy = g.y + p.ly * s;
+      const wz = g.z + p.lz * s;
+      const inv = 1 / (D + wz);
+      const col = (stage.cx + wx * fx * inv) | 0;
+      const row = (stage.baseY + g.rowShift - wy * fy * inv) | 0;
+      if (col < 0 || col >= grid.cols || row < stage.y0 || row >= grid.rows) continue;
+      const idx = row * grid.cols + col;
+      if (wz < grid.depth[idx]) {
+        grid.depth[idx] = wz;
+        grid.code[idx] = p.ch.charCodeAt(0);
+        grid.col[idx] = p.ci;
+      }
+    }
+  }
+}
+
+/* =========================================================
+   07. 白色驯鹿（字符剪影，带跑动腿部动画）
+   ========================================================= */
+/* 驯鹿点阵：手绘字符画（43 列 × 26 行，'#' 为剪影，'.' 为空白）
+   上面 17 行为鹿角/头颈，下 9 行为躯干；四条腿在 drawDeer 里按帧摆动 */
+const DEER_ART = [
+  '............................#............#.',
+  '.............................#..........#..',
+  '..............................#........#...',
+  '...............................#.......#...',
+  '...............................#......#....',
+  '................................#....#.....',
+  '................................######.....',
+  '................................########...',
+  '................................########...',
+  '................................########...',
+  '...............................#######.....',
+  '..............................###..........',
+  '.............................###...........',
+  '............................###............',
+  '...........................###.............',
+  '...........................####............',
+  '..........................####.............',
+  '.#.......................####..............',
+  '.#........##################...............',
+  '..#....#####################...............',
+  '...#.#########################.............',
+  '....###########################............',
+  '...#############################...........',
+  '....###########################............',
+  '.....#########################.............',
+  '.......#####################...............',
+];
+
+function drawDeer(p6, stage) {
+  if (p6 <= 0) return;
+  const run = easeInOutCubic(clamp(p6 / 0.60));
+  const dc = lerp(-36, grid.cols * 0.60, run);        // 入场→停住的位置（列）
+  const K = Math.max(0.70, (stage.srows / 121) * 1.00); // 每格缩放（鹿的整体大小）
+  const groundRow = stage.baseY + stage.srows * 0.006;   // 地面所在行（跟随布局）
+  const artH = DEER_ART.length, artW = DEER_ART[0].length;
+  const legRows = Math.round(11 * K);                  // 腿占的行数
+  const outH = Math.round(artH * K), outW = Math.round(artW * K);
+  const topRow = groundRow - (outH + legRows);
+  const bob = Math.sin(clock * 15) * 0.45;             // 跑动起伏（行）
+  const phase = clock * 16;
+  const left = dc - Math.round(18 * K);
+  const ciWht = pal('#ffffff'), ciBody = pal('#dceaff');  // 注意：必须走 pal()，直接写颜色字符串会被存成 NaN                // 点阵最左列
+
+  // 采样：输出格覆盖源图的整块区域，只要区域内有一个 '#' 就点亮，避免缩放后漏行漏列
+  for (let r = 0; r < outH; r++) {
+    const r0 = Math.floor(r / K), r1 = Math.min(artH - 1, Math.floor((r + 1) / K));
+    const upper = r < 17 * K;                          // 鹿角/头颈：亮白
+    for (let c = 0; c < outW; c++) {
+      const c0 = Math.floor(c / K), c1 = Math.min(artW - 1, Math.floor((c + 1) / K));
+      let hit = false;
+      for (let rr = r0; rr <= r1 && !hit; rr++) {
+        const line = DEER_ART[rr];
+        for (let cc = c0; cc <= c1; cc++) if (line[cc] === '#') { hit = true; break; }
+      }
+      if (!hit) continue;
+      putCell(left + c, topRow + r + bob, 64, upper ? ciWht : ciBody, -200);
+    }
+  }
+
+  // 先在剪影周围挖一圈"暗边"，让白鹿从密集的树里跳出来
+  const ciVoid = pal('#08101c');
+  const occ = new Set();
+  for (let r = 0; r < outH; r++) {
+    const r0 = Math.floor(r / K), r1 = Math.min(artH - 1, Math.floor((r + 1) / K));
+    for (let c = 0; c < outW; c++) {
+      const c0 = Math.floor(c / K), c1 = Math.min(artW - 1, Math.floor((c + 1) / K));
+      for (let rr = r0; rr <= r1; rr++) {
+        const line = DEER_ART[rr];
+        for (let cc = c0; cc <= c1; cc++) if (line[cc] === '#') { occ.add(r + ',' + c); rr = r1; break; }
+      }
+    }
+  }
+  for (const key of occ) {
+    const [r, c] = key.split(',').map(Number);
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      if (occ.has((r + dy) + ',' + (c + dx))) continue;
+      putCell(left + c + dx, topRow + r + dy + bob, 32, ciVoid, -201);
+    }
+  }
+
+  // 四条腿：从躯干下沿垂到地面，跑动时交替摆动
+  const legs = [-9, -5, 4, 8];
+  for (let i = 0; i < legs.length; i++) {
+    const bx = left + Math.round((18 + legs[i]) * K);
+    const sw = Math.sin(phase + i * 1.7) * 2.6 * K;
+    for (let k = 0; k <= legRows; k++) {
+      const t = k / legRows;
+      putCell(bx + sw * t * t, topRow + outH + k + bob, 64, ciWht, -200);
+    }
+  }
+}
+
+/* =========================================================
+   08. HUD / 结尾大字
+   ========================================================= */
+const HINTS = [
+  ['FIST, THEN OPEN', '握拳后张开'],
+  ['OPEN + CIRCLE', '单手张开，另一手画圈'],
+  ['SNAP FINGER', '打响指'],
+  ['POINT + CIRCLE', '食指画圈'],
+  ['BOTH HANDS UP', '双手张开并举高'],
+  ['SHOW A V', '比 V 手势'],
+];
+
+function drawHUD() {
+  const ciKey = pal('#7fc4ff');
+  const ciTxt = pal('#e8f2ff');
+  const ciDim = pal('#7d96b4');
+  const ciWarn = pal('#ffcf72');
+
+  const top = splitMode ? Math.floor(grid.rows * 0.5) + 2 : 2;
+
+  const cur = Math.min(6, seg + 1);
+  putStr('GESTURE ' + cur + ' / 6', 3, top, ciKey);
+  putStr(seg >= 6 ? 'COMPLETE' : HINTS[cur - 1][0], 3, top + 2, ciTxt);
+
+  // 手势保持进度条
+  const hold = currentHoldProgress();
+  if (hold > 0) {
+    const filled = Math.round(hold * 12);
+    const bar = '[' + '='.repeat(filled) + '.'.repeat(12 - filled) + ']';
+    putStr(bar, 3, top + 4, hold >= 1 ? ciWarn : ciDim);
+  }
+
+  if (autoPlay) putStr('AUTO PLAY', 3, top + 6, ciDim);
+  else if (handStatus === 0) putStr('NO HAND IN VIEW', 3, top + 6, ciDim);
+  else if (seg < 6) putStr(handStatus + ' HAND' + (handStatus > 1 ? 'S' : '') + ' · HOLD', 3, top + 6, ciDim);
+
+  if (paused) putStr('PAUSED', 3, 10, ciWarn);
+
+  // 右下角进度：六段小方块
+  const row = grid.rows - 3;
+  const label = seg + '/6';
+  putStr(label, grid.cols - 6 - 3, row, ciDim);
+  for (let k = 0; k < 6; k++) {
+    putCell(grid.cols - 5 + k, row, (k < seg ? '#' : '-').charCodeAt(0), k < seg ? pal('#ffd873') : ciDim, -1e6);
+  }
+}
+
+function drawTitle() {
+  const size = Math.min(W * 0.082, 62);
+  ctx.save();
+  // 底部压暗，让结尾大字压在礼物堆上也读得清
+  const g = ctx.createLinearGradient(0, H * 0.84, 0, H);
+  g.addColorStop(0, 'rgba(5,9,16,0)');
+  g.addColorStop(1, 'rgba(5,9,16,0.88)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, H * 0.84, W, H * 0.16);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = '700 ' + size.toFixed(0) + 'px ui-monospace, SFMono-Regular, Menlo, monospace';
+  if ('letterSpacing' in ctx) ctx.letterSpacing = (size * 0.14).toFixed(1) + 'px';
+  ctx.shadowColor = 'rgba(255,214,130,.85)';
+  ctx.shadowBlur = size * 0.7;
+  ctx.fillStyle = '#fff3d0';
+  ctx.fillText('MERRY CHRISTMAS', W / 2, H * 0.925);
+  ctx.shadowBlur = 0;
+  ctx.font = '400 ' + Math.max(10, size * 0.20).toFixed(0) + 'px ui-monospace, Menlo, monospace';
+  ctx.fillStyle = 'rgba(180,206,232,.9)';
+  if ('letterSpacing' in ctx) ctx.letterSpacing = (size * 0.1).toFixed(1) + 'px';
+  ctx.fillText('R REPLAY  ·  SPACE NEXT  ·  V SPLIT  ·  G GUIDE', W / 2, H * 0.975);
+  ctx.restore();
+}
+
+/* =========================================================
+   09. 时间线 / 交互
+   ========================================================= */
+const segStart = new Float64Array(8);
+let seg = 0;              // 已触发的段数（0 = 还没开始）
+let clock = 0;            // 动画时钟（秒）
+let lastTs = 0;
+let paused = false;
+let splitMode = false;
+let autoPlay = true;
+let handStatus = 0;
+
+function prog(n) {
+  if (seg < n) return 0;
+  const s = segStart[n];
+  return clamp((clock - s) / CFG.TIMELINE[n - 1]);
+}
+
+let holdTimers = {};      // 各手势的保持计时
+function currentHoldProgress() {
+  const keys = Object.keys(holdTimers);
+  if (!keys.length) return 0;
+  let m = 0;
+  for (const k of keys) m = Math.max(m, holdTimers[k] / CFG.GESTURE.HOLD);
+  return clamp(m);
+}
+
+function resetAll() {
+  seg = 0;
+  clock = 0;
+  holdTimers = {};
+  handHist.clear();
+  pushedStamp = -1;
+  fistTime = -1e9;
+  snapState = 0;
+  for (let i = 0; i < 8; i++) segStart[i] = 0;
+}
+
+function beginShow() {
+  resetAll();
+  if (seg === 0) startSegment(1);
+}
+
+function startSegment(n) {
+  if (n < 1 || n > 6) return;
+  seg = Math.max(seg, n);
+  for (let k = 1; k <= n; k++) segStart[k] = clock;
+  // 前面跳过的段直接判定为已完成
+  for (let k = 1; k < n; k++) segStart[k] = clock - 999;
+  holdTimers = {};
+  playSegSound(n);
+}
+
+function nextSegment() {
+  if (seg >= 6) return;
+  startSegment(seg + 1);
+}
+
+/* =========================================================
+   10. 音效（全部 Web Audio 实时合成）
+   ========================================================= */
+let AC = null;
+function audioOn() {
+  if (!AC) {
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (Ctor) { try { AC = new Ctor(); } catch (e) { AC = null; } }
+  }
+  if (AC && AC.state === 'suspended') AC.resume();
+}
+
+function beep(opt) {
+  if (!AC) return;
+  const freq = opt.freq || 440;
+  const dur = opt.dur || 0.2;
+  const type = opt.type || 'sine';
+  const gain = opt.gain || 0.1;
+  const delay = opt.delay || 0;
+  const t = AC.currentTime + delay;
+  const o = AC.createOscillator();
+  const g = AC.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(freq, t);
+  if (opt.freq2) o.frequency.exponentialRampToValueAtTime(Math.max(30, opt.freq2), t + dur);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.linearRampToValueAtTime(gain, t + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(AC.destination);
+  o.start(t);
+  o.stop(t + dur + 0.05);
+}
+
+function noiseBurst(dur, gain, hp, delay) {
+  if (!AC) return;
+  const t = AC.currentTime + (delay || 0);
+  const len = Math.max(1, Math.floor(AC.sampleRate * dur));
+  const buf = AC.createBuffer(1, len, AC.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+  const src = AC.createBufferSource();
+  src.buffer = buf;
+  const f = AC.createBiquadFilter();
+  f.type = 'highpass';
+  f.frequency.value = hp || 1200;
+  const g = AC.createGain();
+  g.gain.value = gain || 0.06;
+  src.connect(f).connect(g).connect(AC.destination);
+  src.start(t);
+}
+
+function playSegSound(n) {
+  if (!AC) return;
+  switch (n) {
+    case 1: // 落灯：叮当
+      for (let i = 0; i < 9; i++) {
+        beep({ freq: 1500 + i * 90, dur: 0.22, gain: 0.035, type: 'sine', delay: i * 0.12 });
+        noiseBurst(0.05, 0.02, 4000, i * 0.12);
+      }
+      break;
+    case 2: // 生长：低频嗡鸣
+      (function () {
+        const t = AC.currentTime;
+        const o = AC.createOscillator(), g = AC.createGain(), f = AC.createBiquadFilter();
+        o.type = 'sawtooth';
+        o.frequency.setValueAtTime(40, t);
+        o.frequency.linearRampToValueAtTime(72, t + 3.6);
+        f.type = 'lowpass';
+        f.frequency.value = 240;
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(0.09, t + 0.7);
+        g.gain.linearRampToValueAtTime(0.0001, t + 4.0);
+        o.connect(f).connect(g).connect(AC.destination);
+        o.start(t);
+        o.stop(t + 4.1);
+      })();
+      break;
+    case 3: // 星星炸开
+      [880, 1174, 1568, 2093, 2637].forEach((f, i) =>
+        beep({ freq: f, dur: 0.32, gain: 0.055, type: 'triangle', delay: i * 0.045 }));
+      noiseBurst(0.45, 0.05, 3000);
+      break;
+    case 4: // 点灯：上行琶音
+      for (let i = 0; i < 14; i++) {
+        beep({ freq: 523 * Math.pow(2, i / 12), dur: 0.20, gain: 0.03, type: 'sine', delay: i * 0.15 });
+      }
+      break;
+    case 5: // 礼物弹出
+      for (let i = 0; i < 12; i++) {
+        beep({ freq: 300 + i * 24, freq2: 520 + i * 26, dur: 0.12, gain: 0.04, type: 'triangle', delay: i * 0.055 });
+      }
+      break;
+    case 6: // 驯鹿铃铛
+      for (let i = 0; i < 10; i++) {
+        beep({ freq: 2100, dur: 0.08, gain: 0.028, type: 'sine', delay: i * 0.11 });
+        noiseBurst(0.05, 0.018, 4200, i * 0.11);
+      }
+      break;
+  }
+}
+
+/* =========================================================
+   11. 摄像头 + MediaPipe 手势
+   ========================================================= */
+let camReady = false;
+let handsReady = false;
+let handsInst = null;
+let latestHands = [];
+let lastHandSeen = 0;
+let sending = false;
+let showStartAt = 0;
+
+const HAND_CONNECTIONS = [
+  [0, 1], [1, 2], [2, 3], [3, 4],
+  [0, 5], [5, 6], [6, 7], [7, 8],
+  [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16],
+  [13, 17], [17, 18], [18, 19], [19, 20],
+  [0, 17],
+];
+
+async function initCamera() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { autoPlay = true; return; }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: 640, height: 480, facingMode: 'user' },
+      audio: false,
+    });
+    video.srcObject = stream;
+    await video.play();
+    camReady = true;
+  } catch (e) {
+    camReady = false;
+    autoPlay = true;
+    return;
+  }
+
+  if (!window.Hands) { autoPlay = true; return; }
+
+  try {
+    handsInst = new window.Hands({
+      locateFile: f => 'https://fastly.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/' + f,
+    });
+    handsInst.setOptions({
+      maxNumHands: 2,
+      modelComplexity: 0,
+      minDetectionConfidence: 0.55,
+      minTrackingConfidence: 0.55,
+    });
+    handsInst.onResults(onHands);
+    handsReady = true;
+    autoPlay = false;
+    pump();
+  } catch (e) {
+    handsReady = false;
+    autoPlay = true;
+  }
+}
+
+async function pump() {
+  if (!handsReady) return;
+  if (camReady && video.readyState >= 2 && !sending) {
+    sending = true;
+    try { await handsInst.send({ image: video }); } catch (e) { /* 忽略单帧错误 */ }
+    sending = false;
+  }
+  setTimeout(pump, 55);
+}
+
+// 手指伸直统一判据：指尖到手腕 > 近节指骨到手腕 + eps * 手掌尺寸
+function analyzeHand(lm, label) {
+  const wrist = lm[0];
+  const palm = Math.max(0.02, Math.hypot(lm[0].x - lm[9].x, lm[0].y - lm[9].y));
+  const tips = [4, 8, 12, 16, 20];
+  const pips = [3, 6, 10, 14, 18];
+  const ext = [];
+  for (let i = 0; i < 5; i++) {
+    const d1 = Math.hypot(lm[tips[i]].x - wrist.x, lm[tips[i]].y - wrist.y);
+    const d2 = Math.hypot(lm[pips[i]].x - wrist.x, lm[pips[i]].y - wrist.y);
+    ext.push(d1 > d2 + CFG.GESTURE.FINGER_EPS * palm);
+  }
+  const count = ext.filter(Boolean).length;
+  return {
+    lm,
+    label: label || 'H',
+    palm,
+    ext,
+    count,
+    open: count >= 4,
+    fist: count <= 1 && !ext[1] && !ext[2],
+    vSign: ext[1] && ext[2] && !ext[3] && !ext[4],
+    point: ext[1] && !ext[2] && !ext[3] && !ext[4],
+    x: (lm[0].x + lm[9].x) / 2,
+    y: (lm[0].y + lm[9].y) / 2,
+    tip: lm[8],
+  };
+}
+
+function onHands(res) {
+  const list = [];
+  if (res && res.multiHandLandmarks) {
+    for (let i = 0; i < res.multiHandLandmarks.length; i++) {
+      const handed = res.multiHandedness && res.multiHandedness[i];
+      const label = handed && handed.label ? handed.label : 'H' + i;
+      list.push(analyzeHand(res.multiHandLandmarks[i], label));
+    }
+  }
+  latestHands = list;
+  handStatus = list.length;
+  handStamp++;
+  if (list.length) lastHandSeen = nowMs();
+}
+
+/* ---- 画圈检测：每只手各自记一条近 2 秒轨迹 ---- */
+const handHist = new Map();   // label -> [{x,y,t}]
+let handStamp = 0;            // 每次 MediaPipe 出结果自增
+let pushedStamp = -1;
+
+function pushHistory() {
+  const t = nowMs();
+  for (const h of latestHands) {
+    let arr = handHist.get(h.label);
+    if (!arr) { arr = []; handHist.set(h.label, arr); }
+    // 食指伸直时记录指尖，否则记录掌心
+    const p = h.point ? h.tip : { x: h.x, y: h.y };
+    arr.push({ x: p.x, y: p.y, t });
+    while (arr.length && t - arr[0].t > CFG.GESTURE.CIRCLE_WIN) arr.shift();
+  }
+}
+
+function circleAngle(arr) {
+  if (!arr || arr.length < 6) return 0;
+  const t = arr[arr.length - 1].t;
+  let cx = 0, cy = 0, n = 0;
+  for (const q of arr) { if (t - q.t > CFG.GESTURE.CIRCLE_WIN) continue; cx += q.x; cy += q.y; n++; }
+  if (n < 6) return 0;
+  cx /= n; cy /= n;
+
+  let rad = 0;
+  for (const q of arr) { if (t - q.t > CFG.GESTURE.CIRCLE_WIN) continue; rad += Math.hypot(q.x - cx, q.y - cy); }
+  rad /= n;
+  if (rad < 0.03) return 0;   // 半径太小，判定为抖动
+
+  let sum = 0, prev = null;
+  for (const q of arr) {
+    if (t - q.t > CFG.GESTURE.CIRCLE_WIN) continue;
+    const a = Math.atan2(q.y - cy, q.x - cx);
+    if (prev !== null) {
+      let d = a - prev;
+      while (d > Math.PI) d -= Math.PI * 2;
+      while (d < -Math.PI) d += Math.PI * 2;
+      sum += d;
+    }
+    prev = a;
+  }
+  return Math.abs((sum * 180) / Math.PI);
+}
+
+/* ---- 手势状态机 ---- */
+let fistTime = -1e9;
+let snapState = 0;      // 0 空闲 / 1 已捏合
+let snapStart = 0;
+
+function updateGestures(dt) {
+  const t = nowMs();
+  const hands = latestHands;
+  if (!hands.length) { handHist.clear(); }
+
+  if (handStamp !== pushedStamp) { pushedStamp = handStamp; pushHistory(); }
+
+  if (autoPlay) return;
+
+  const want = seg + 1;            // 当前需要的手势
+  const angleOf = h => circleAngle(handHist.get(h.label));
+
+  const bump = (key, cond) => {
+    if (!cond) { holdTimers[key] = 0; return false; }
+    holdTimers[key] = (holdTimers[key] || 0) + dt;
+    return holdTimers[key] >= CFG.GESTURE.HOLD;
+  };
+
+  // 1) 握拳 -> 张开
+  if (want === 1) {
+    if (hands.some(h => h.fist)) fistTime = t;
+    if (hands.some(h => h.open) && t - fistTime < CFG.GESTURE.FIST_WIN) {
+      if (bump('open', true)) { fistTime = -1e9; nextSegment(); return; }
+    } else {
+      holdTimers.open = 0;
+    }
+  }
+
+  // 2) 单手张开 + 另一手画圈（允许同一只手张开同时画圈）
+  if (want === 2) {
+    const hasOpen = hands.some(h => h.open);
+    const maxAngle = hands.reduce((m, h) => Math.max(m, angleOf(h)), 0);
+    if (hasOpen && maxAngle >= CFG.GESTURE.CIRCLE_DEG) {
+      holdTimers.circle = (holdTimers.circle || 0) + dt;
+      if (holdTimers.circle >= 0.12) { nextSegment(); return; }
+    } else {
+      holdTimers.circle = 0;
+    }
+  }
+
+  // 3) 打响指：拇指与中指迅速捏合再分开
+  if (want === 3) {
+    for (const h of hands) {
+      const thumb = h.lm[4], mid = h.lm[12];
+      const d = Math.hypot(thumb.x - mid.x, thumb.y - mid.y) / h.palm;
+      if (d < 0.38) { snapState = 1; snapStart = t; }
+      else if (snapState === 1 && d > 0.85) {
+        if (t - snapStart < CFG.GESTURE.SNAP_WIN) { snapState = 0; nextSegment(); return; }
+        snapState = 0;
+      } else if (t - snapStart > 800) snapState = 0;
+    }
+  }
+
+  // 4) 食指画圈：必须是伸出食指的那只手自己转够 300°
+  if (want === 4) {
+    const ok = hands.some(h => h.point && angleOf(h) >= CFG.GESTURE.CIRCLE_DEG);
+    if (ok) {
+      holdTimers.pointCircle = (holdTimers.pointCircle || 0) + dt;
+      if (holdTimers.pointCircle >= 0.12) { nextSegment(); return; }
+    } else {
+      holdTimers.pointCircle = 0;
+    }
+  }
+
+  // 5) 双手张开并举高
+  if (want === 5) {
+    const both = hands.length >= 2 && hands.every(h => h.open);
+    const raised = hands.length >= 2 && hands.every(h => h.y < 0.58);
+    if (bump('both', both && raised)) { nextSegment(); return; }
+  }
+
+  // 6) V 手势
+  if (want === 6) {
+    if (bump('v', hands.some(h => h.vSign))) { nextSegment(); return; }
+  }
+}
+
+/* =========================================================
+   12. 摄像头窗渲染
+   ========================================================= */
+function roundRectPath(x, y, w, h, r) {
+  ctx.beginPath();
+  if (ctx.roundRect) { ctx.roundRect(x, y, w, h, r); return; }
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function camRect() {
+  if (splitMode) return { x: 0, y: 0, w: W, h: H * 0.5 };
+  const w = Math.min(W * 0.30, 320);
+  const h = (w * 9) / 16;
+  return { x: W - w - 16, y: 16, w, h };
+}
+
+function drawCamera() {
+  const r = camRect();
+  if (!r) return;
+
+  ctx.save();
+  roundRectPath(r.x, r.y, r.w, r.h, splitMode ? 0 : 10);
+  ctx.clip();
+
+  ctx.fillStyle = '#070c14';
+  ctx.fillRect(r.x, r.y, r.w, r.h);
+
+  if (camReady && video.readyState >= 2) {
+    ctx.save();
+    ctx.translate(r.x + r.w, r.y);
+    ctx.scale(-1, 1);          // 左右镜像
+    ctx.globalAlpha = 0.9;
+    ctx.drawImage(video, 0, 0, r.w, r.h);
+    ctx.restore();
+
+    // 手部骨骼
+    const scaleX = r.w, scaleY = r.h;
+    for (const h of latestHands) {
+      const lm = h.lm;
+      ctx.lineWidth = Math.max(1, r.w * 0.004);
+      ctx.strokeStyle = h.open ? 'rgba(120,240,170,.85)' : 'rgba(140,200,255,.7)';
+      ctx.beginPath();
+      for (const c of HAND_CONNECTIONS) {
+        const a = lm[c[0]], b = lm[c[1]];
+        ctx.moveTo(r.x + (1 - a.x) * scaleX, r.y + a.y * scaleY);
+        ctx.lineTo(r.x + (1 - b.x) * scaleX, r.y + b.y * scaleY);
+      }
+      ctx.stroke();
+
+      for (let i = 0; i < lm.length; i++) {
+        const isTip = i === 4 || i === 8 || i === 12 || i === 16 || i === 20;
+        const px = r.x + (1 - lm[i].x) * scaleX;
+        const py = r.y + lm[i].y * scaleY;
+        ctx.beginPath();
+        ctx.arc(px, py, isTip ? Math.max(2, r.w * 0.008) : Math.max(1.2, r.w * 0.004), 0, 6.283);
+        ctx.fillStyle = isTip && h.open ? '#7dfab0' : 'rgba(220,240,255,.9)';
+        ctx.fill();
+      }
+    }
+  } else {
+    ctx.fillStyle = '#5b7593';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '600 ' + Math.min(grid.ch * 1.5, Math.max(11, r.h * 0.07)).toFixed(0) + 'px ui-monospace, Menlo, monospace';
+    ctx.fillText('CAMERA · ALLOW ACCESS', r.x + r.w / 2, r.y + r.h / 2);
+  }
+
+  // 状态文字（左下角）
+  const st = latestHands.length === 0 ? 'NO HAND'
+    : latestHands.length === 1 ? '1 HAND'
+      : '2 HANDS · HOLD';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'bottom';
+  ctx.font = '600 ' + Math.min(grid.ch * 1.25, Math.max(9, r.w * 0.028)).toFixed(0) + 'px ui-monospace, Menlo, monospace';
+  ctx.fillStyle = 'rgba(150,255,200,.92)';
+  ctx.fillText(st, r.x + r.w * 0.03, r.y + r.h - r.h * 0.04);
+
+  ctx.restore();
+
+  // 边框
+  ctx.save();
+  roundRectPath(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1, splitMode ? 0 : 10);
+  ctx.strokeStyle = 'rgba(130,185,230,.35)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.restore();
+}
+
+/* =========================================================
+   13. 布局 / 主循环
+   ========================================================= */
+function computeStage() {
+  const y0 = splitMode ? Math.floor(grid.rows * 0.5) : 0;
+  const srows = grid.rows - y0;
+  const D = 340;
+  let focalX = (0.86 * grid.cols * D) / (2 * CFG.TREE.RADIUS);
+  let focalY = focalX * (grid.cw / grid.ch);
+  const maxFY = (0.74 * srows * D) / CFG.TREE.HEIGHT;
+  if (focalY > maxFY) {
+    focalY = maxFY;
+    focalX = focalY * (grid.ch / grid.cw);
+  }
+  return {
+    y0, srows, D, focalX, focalY,
+    cx: grid.cols * 0.5,
+    baseY: y0 + srows * (splitMode ? 0.75 : 0.86),
+  };
+}
+
+function drawCharGrid() {
+  const cw = grid.cw, chh = grid.ch;
+  const fh = chh * 0.98;
+  ctx.font = fh.toFixed(1) + 'px ui-monospace, SFMono-Regular, Menlo, Consolas, "Courier New", monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  let lastCi = -1;
+  for (let r = 0; r < grid.rows; r++) {
+    const y = r * chh + chh * 0.54;
+    const base = r * grid.cols;
+    for (let c = 0; c < grid.cols; c++) {
+      const i = base + c;
+      const code = grid.code[i];
+      if (code === 0) continue;
+      const ci = grid.col[i];
+      if (ci !== lastCi) { ctx.fillStyle = palette[ci] || '#ffffff'; lastCi = ci; }
+      ctx.fillText(chStr(code), c * cw + cw * 0.5, y);
+    }
+  }
+}
+
+function render(dt, now) {
+  paintBg();
+  grid.code.fill(0);
+  grid.depth.fill(1e9);
+
+  drawSky(dt, now);
+
+  const stage = computeStage();
+  const p1 = prog(1), p2 = prog(2), p3 = prog(3), p4 = prog(4), p5 = prog(5), p6 = prog(6);
+
+  if (seg >= 1) drawFallingLights(p1, stage);
+  if (p2 > 0) drawTree(stage, p2);
+  if (p2 > 0) drawGroundLights(stage, p2);
+  if (seg >= 3) drawStar(stage, p3);
+  if (seg >= 4) drawTreeLights(p4, stage);
+  if (seg >= 5) drawGifts(p5, stage);
+  if (seg >= 6) drawDeer(p6, stage);
+
+  drawHUD();
+  drawCharGrid();
+  drawCamera();
+  if (seg >= 6 && p6 > 0.90) drawTitle();
+
+  if (paused) {
+    ctx.fillStyle = 'rgba(4,8,14,.35)';
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+function loop(ts) {
+  requestAnimationFrame(loop);
+  const dt = lastTs ? Math.min(0.05, (ts - lastTs) / 1000) : 0;
+  lastTs = ts;
+
+  if (!paused) {
+    clock += dt;
+    updateGestures(dt);
+  }
+
+  // 自动播放推进
+  if (!paused && autoPlay && seg >= 1 && seg < 6) {
+    if (clock - segStart[seg] > CFG.TIMELINE[seg - 1]) startSegment(seg + 1);
+  }
+  // 有摄像头但长时间没有手势 -> 退回自动播放
+  if (!paused && !autoPlay && handsReady) {
+    const lastActive = Math.max(lastHandSeen, showStartAt);
+    if (nowMs() - lastActive > CFG.AUTO_IDLE) {
+      autoPlay = true;
+      if (seg === 0) startSegment(1);
+    }
+  }
+
+  const t = ts / 1000;
+  render(dt, t);
+}
+
+/* =========================================================
+   14. 键盘 / 说明卡 / 启动
+   ========================================================= */
+const intro = document.getElementById('intro');
+const startBtn = document.getElementById('startBtn');
+
+function showIntro(on) {
+  intro.classList.toggle('hide', !on);
+}
+
+startBtn.addEventListener('click', () => {
+  showIntro(false);
+  audioOn();
+  showStartAt = nowMs();
+  resetAll();
+  initCamera();
+  // 无摄像头 / 无 MediaPipe 时自动开演
+  setTimeout(() => {
+    if (autoPlay && seg === 0) startSegment(1);
+  }, 1100);
+});
+
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === ' ') { e.preventDefault(); audioOn(); nextSegment(); }
+  else if (k === 'p') { paused = !paused; }
+  else if (k === 'r') { audioOn(); resetAll(); startSegment(1); }
+  else if (k === 'v') { splitMode = !splitMode; }
+  else if (k === 'g') { showIntro(intro.classList.contains('hide')); }
+  else if (k >= '1' && k <= '6') { audioOn(); startSegment(parseInt(k, 10)); }
+});
+
+window.addEventListener('resize', resize);
+
+/* ---- 启动 ---- */
+resize();
+initSky();
+buildTree();
+buildStar();
+buildLights();
+buildGifts();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
